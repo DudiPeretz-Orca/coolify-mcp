@@ -1260,6 +1260,143 @@ describe('CoolifyMcpServer v2', () => {
       expect(text).toContain('DEPLOYER_URL not configured');
       expect(fetchSpy).not.toHaveBeenCalled();
     });
+
+    describe('kind "app"', () => {
+      const manifest = { name: 'myapp', port: 3000, secret_names: ['DB_PASSWORD'] };
+      const beginArgs = {
+        action: 'begin',
+        kind: 'app',
+        manifest,
+        app_zip_size: 1234,
+        app_zip_sha256: SHA,
+      };
+
+      it('refuses_secret_values_in_manifest with zero HTTP requests', async () => {
+        const cases: Array<Record<string, unknown>> = [
+          { ...beginArgs, secrets: { A: 'x' } },
+          { ...beginArgs, secret_values: { A: 'x' } },
+          { ...beginArgs, password: 'x' },
+          { ...beginArgs, manifest: { ...manifest, secrets: { A: 'x' } } },
+          { ...beginArgs, manifest: { ...manifest, secret_values: { A: 'x' } } },
+          { ...beginArgs, manifest: { ...manifest, password: 'x' } },
+          { ...beginArgs, manifest: { ...manifest, env: { STRIPE_API_KEY: 'x' } } },
+          { ...beginArgs, manifest: { ...manifest, env: { DB_PASSWORD: 'x' } } },
+          { ...beginArgs, manifest: { ...manifest, env: { MY_TOKEN: 'x' } } },
+          { ...beginArgs, manifest: { ...manifest, env: { APP_SECRET: 'x' } } },
+          { ...beginArgs, manifest: { ...manifest, env: { SSH_PRIVATE_KEY: 'x' } } },
+        ];
+        for (const c of cases) {
+          const res = await callArtifactRaw(deployerServer, c);
+          expect(res.isError).toBe(true);
+          expect(res.content[0].text).toMatch(/refused/);
+        }
+        const { inputSchema } = getTool(deployerServer);
+        expect(inputSchema.safeParse({ ...beginArgs, secrets: { A: 'x' } }).success).toBe(false);
+        expect(fetchSpy).not.toHaveBeenCalled();
+      });
+
+      it('app_flow_returns_review_url', async () => {
+        fetchSpy
+          .mockResolvedValueOnce(jsonResponse(200, { apps_mode: 'on', static: true }))
+          .mockResolvedValueOnce(
+            jsonResponse(201, {
+              upload_id: 'up1',
+              upload_url: 'https://s3.test/b',
+              fields: { key: 'k' },
+              expires_in: 900,
+            }),
+          )
+          .mockResolvedValueOnce(
+            jsonResponse(202, {
+              deploy_id: 'd1',
+              name: 'myapp',
+              state: 'awaiting_approval',
+              review_url: 'https://deployer.test/ui/review/tok',
+              url: 'https://myapp.apps.tools.orca-internal.net',
+            }),
+          );
+        const begin = JSON.parse(await callArtifact(deployerServer, beginArgs));
+        expect(begin.upload_url).toBe('https://s3.test/b');
+        expect(begin.fields).toEqual({ key: 'k' });
+        expect(begin.instructions).toMatch(/multipart\/form-data/);
+        expect(begin.instructions).toMatch(/LAST/);
+        const [beginUrl, beginInit] = fetchSpy.mock.calls[1];
+        expect(String(beginUrl)).toBe(`${DEPLOYER}/v1/apps/uploads`);
+        expect(JSON.parse((beginInit as RequestInit).body as string)).toEqual({
+          manifest,
+          size: 1234,
+          sha256: SHA,
+        });
+        const commit = JSON.parse(
+          await callArtifact(deployerServer, { action: 'commit', kind: 'app', upload_id: 'up1' }),
+        );
+        expect(commit.review_url).toBe('https://deployer.test/ui/review/tok');
+        expect(String(fetchSpy.mock.calls[2][0])).toBe(`${DEPLOYER}/v1/apps/uploads/up1/commit`);
+      });
+
+      it('app_status_has_no_logs', async () => {
+        fetchSpy
+          .mockResolvedValueOnce(jsonResponse(200, { name: 'myapp', status: 'running' }))
+          .mockResolvedValueOnce(jsonResponse(200, { name: 'myapp', status: 'running' }))
+          .mockResolvedValueOnce(
+            jsonResponse(200, {
+              state: 'live',
+              logs_url: 'https://deployer.test/ui/apps/myapp/logs',
+            }),
+          );
+        const a = JSON.parse(
+          await callArtifact(deployerServer, { action: 'app_status', name: 'myapp' }),
+        );
+        expect(a.app.name).toBe('myapp');
+        const b = JSON.parse(
+          await callArtifact(deployerServer, {
+            action: 'app_status',
+            name: 'myapp',
+            deploy_id: 'd1',
+          }),
+        );
+        expect(b.deploy.state).toBe('live');
+        const urls = fetchSpy.mock.calls.map((c) => String(c[0]));
+        expect(urls).toEqual([
+          `${DEPLOYER}/v1/apps/myapp`,
+          `${DEPLOYER}/v1/apps/myapp`,
+          `${DEPLOYER}/v1/apps/myapp/deploys/d1`,
+        ]);
+        expect(urls.some((u) => /\/logs$|restart/.test(u))).toBe(false);
+        const { inputSchema } = getTool(deployerServer);
+        expect(inputSchema.safeParse({ action: 'logs', name: 'myapp' }).success).toBe(false);
+        expect(inputSchema.safeParse({ action: 'restart', name: 'myapp' }).success).toBe(false);
+      });
+
+      it('apps_mode_off_refused', async () => {
+        fetchSpy.mockResolvedValueOnce(jsonResponse(200, { apps_mode: 'off', static: true }));
+        const res = await callArtifactRaw(deployerServer, beginArgs);
+        expect(res.isError).toBe(true);
+        expect(res.content[0].text).toMatch(/switched off/);
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+      });
+
+      it('static_flow_unchanged: kind static and omitted both hit /v1/uploads', async () => {
+        fetchSpy.mockImplementation(() => Promise.resolve(jsonResponse(200, { upload_id: 'u' })));
+        await callArtifact(deployerServer, {
+          action: 'begin',
+          name: 'a',
+          owner: 'o',
+          mode: 'create',
+        });
+        await callArtifact(deployerServer, {
+          action: 'begin',
+          kind: 'static',
+          name: 'a',
+          owner: 'o',
+          mode: 'create',
+        });
+        expect(fetchSpy.mock.calls.map((c) => String(c[0]))).toEqual([
+          `${DEPLOYER}/v1/uploads`,
+          `${DEPLOYER}/v1/uploads`,
+        ]);
+      });
+    });
   });
 
   describe('tool registry hardening (Orca fork — obot gateway has no tool filter)', () => {

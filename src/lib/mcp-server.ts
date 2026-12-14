@@ -951,10 +951,52 @@ export class CoolifyMcpServer extends McpServer {
       'artifact',
       {
         description:
-          'Deploy a static artifact via the artifact deployer: begin → append text parts (~20KB) or upload_url for binary files (sandbox uploads the bytes) → commit → status',
+          'Deploy via the artifact deployer. kind "static" (default): begin → append text parts (~20KB) or upload_url for binary files (sandbox uploads the bytes) → commit → status. ' +
+          'kind "app" (full Dockerfile app): zip the source in the sandbox, compute its size and sha256, call begin with kind "app", manifest, app_zip_size and app_zip_sha256; ' +
+          'the reply has upload_url + fields: the sandbox POSTs the zip as multipart/form-data with every field first and the file last, then call commit with kind "app" and upload_id. ' +
+          'Commit returns review_url: give it to the user, who must open it in a browser, sign in with Google, enter secret values and approve; nothing is deployed until then. ' +
+          'NEVER ask for or place secret values in the manifest: declare names in secret_names, the user enters values on the review page. ' +
+          'Check progress with action app_status (name, optional deploy_id). There is no logs or restart action for apps through this tool. ' +
+          'The app URL is https://<name>.apps.tools.orca-internal.net; per access_mode, only the owner (only_me), the listed access_emails (selected) or any signed-in Orca employee (everyone) can open it.',
         inputSchema: z
           .object({
-            action: z.enum(['begin', 'append', 'upload_url', 'commit', 'status']),
+            action: z.enum(['begin', 'append', 'upload_url', 'commit', 'status', 'app_status']),
+            kind: z.enum(['static', 'app']).optional(),
+            manifest: z
+              .object({
+                name: z.string(),
+                port: z.number().int().optional(),
+                health_path: z.string().optional(),
+                persist: z.boolean().optional(),
+                quota_mb: z.number().int().optional(),
+                env: z
+                  .record(z.string(), z.string())
+                  .optional()
+                  .describe('non-secret environment only; secrets go in secret_names'),
+                secret_names: z.array(z.string()).optional(),
+                access_mode: z.enum(['only_me', 'selected', 'everyone']).optional(),
+                access_emails: z.array(z.string()).optional(),
+              })
+              .strict()
+              .optional()
+              .describe('app begin only; has no field for secret values'),
+            app_zip_size: z
+              .number()
+              .int()
+              .positive()
+              .max(104_857_600)
+              .optional()
+              .describe('app begin only: zip size in bytes (<=100 MB)'),
+            app_zip_sha256: z
+              .string()
+              .regex(/^[0-9a-f]{64}$/)
+              .optional()
+              .describe('app begin only: lowercase hex sha256 of the zip'),
+            deploy_id: z
+              .string()
+              .regex(/^[A-Za-z0-9_-]{1,64}$/)
+              .optional()
+              .describe('app_status only'),
             name: z.string().optional(),
             owner: z.string().optional(),
             mode: z.enum(['create', 'update']).optional(),
@@ -1021,12 +1063,103 @@ export class CoolifyMcpServer extends McpServer {
               errorResult(`Error: ${error instanceof Error ? error.message : String(error)}`),
           );
 
+        const isApp = args.kind === 'app';
+        const rawArgs = args as Record<string, unknown>;
+
+        if (isApp || args.action === 'app_status') {
+          // Secret values never travel through this tool. Refuse before any request.
+          const bannedKeys = new Set(['secrets', 'secret_values', 'secretvalues', 'password']);
+          const manifestKeys =
+            rawArgs.manifest && typeof rawArgs.manifest === 'object'
+              ? Object.keys(rawArgs.manifest as object)
+              : [];
+          const banned = [...Object.keys(rawArgs), ...manifestKeys].find((k) =>
+            bannedKeys.has(k.toLowerCase()),
+          );
+          if (banned) {
+            return errorResult(
+              `Error: refused: '${banned}' is not accepted. Never put secret values in this tool: declare the name in manifest.secret_names and the user enters the value on the review page.`,
+            );
+          }
+          const env = (rawArgs.manifest as { env?: Record<string, unknown> } | undefined)?.env;
+          const secretish = Object.keys(env ?? {}).find((k) =>
+            /SECRET|TOKEN|PASSWORD|PRIVATE_KEY|API_KEY/i.test(k),
+          );
+          if (secretish) {
+            return errorResult(
+              `Error: refused: env key '${secretish}' looks like a secret. Declare it in manifest.secret_names and the user enters the value on the review page.`,
+            );
+          }
+        }
+
+        if (args.action === 'app_status' || isApp) {
+          const appRequired: Record<string, readonly string[]> = {
+            begin: ['manifest', 'app_zip_size', 'app_zip_sha256'],
+            commit: ['upload_id'],
+            app_status: ['name'],
+          };
+          const need = appRequired[args.action];
+          if (!need) {
+            return errorResult(
+              `Error: action ${args.action} is not available for kind "app" (use begin, commit or app_status)`,
+            );
+          }
+          const lacking = need.filter((k) => {
+            const v = rawArgs[k];
+            return v === undefined || v === '';
+          });
+          if (lacking.length > 0) {
+            return errorResult(`Error: ${args.action} requires: ${lacking.join(', ')}`);
+          }
+          const appDeployer = this.deployer;
+          if (!appDeployer) {
+            return errorResult('Error: DEPLOYER_URL not configured');
+          }
+          if (args.action === 'app_status') {
+            if (!/^[A-Za-z0-9_-]{1,64}$/.test(args.name!)) {
+              return errorResult('Error: name has invalid characters');
+            }
+            return run(async () => {
+              const status = await appDeployer.appStatus(args.name!);
+              if (!args.deploy_id) return { app: status };
+              return {
+                app: status,
+                deploy: await appDeployer.deployStatus(args.name!, args.deploy_id),
+              };
+            });
+          }
+          if (args.action === 'commit') {
+            return run(() => appDeployer.commitAppUpload(args.upload_id!));
+          }
+          // begin
+          const caps = (await appDeployer.capabilities().catch(() => undefined)) as
+            { apps_mode?: string } | undefined;
+          if (caps?.apps_mode !== 'on') {
+            return errorResult(
+              'Error: full-app deploys are switched off on this deployer (apps_mode is not on). Only static artifacts can be deployed right now.',
+            );
+          }
+          return run(async () => {
+            const reply = (await appDeployer.beginAppUpload(
+              args.manifest!,
+              args.app_zip_size!,
+              args.app_zip_sha256!,
+            )) as Record<string, unknown>;
+            return {
+              ...reply,
+              instructions:
+                'In the sandbox, POST the zip to upload_url as multipart/form-data: send every key/value in fields first, in order, then the zip as the LAST part named "file" (this is a presigned S3 POST, not a PUT). Then call this tool with kind "app", action "commit" and this upload_id. Give the review_url from commit to the user: they open it in a browser, enter secret values and approve.',
+            };
+          });
+        }
+
         const required = {
           begin: ['name', 'owner', 'mode'],
           append: ['upload_id', 'index', 'total'],
           upload_url: ['upload_id', 'path', 'size', 'sha256'],
           commit: ['upload_id'],
           status: ['deployment_uuid'],
+          app_status: [],
         } as const;
         const missing = required[args.action].filter((k) => {
           const v = (args as Record<string, unknown>)[k];
@@ -1077,6 +1210,8 @@ export class CoolifyMcpServer extends McpServer {
             return run(() => deployer.commit(args.upload_id!));
           case 'status':
             return run(() => deployer.status(args.deployment_uuid!));
+          default:
+            return errorResult('Error: unsupported action');
         }
       },
     );

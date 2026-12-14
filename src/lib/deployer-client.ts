@@ -9,6 +9,19 @@ const TIMEOUT_MS = 120_000;
 // Commit pushes to GitHub, creates the Coolify app and queues the deploy in one request.
 const COMMIT_TIMEOUT_MS = 600_000;
 
+/** App manifest as the deployer accepts it. There is deliberately no field for secret values. */
+export interface AppManifest {
+  name: string;
+  port?: number;
+  health_path?: string;
+  persist?: boolean;
+  quota_mb?: number;
+  env?: Record<string, string>;
+  secret_names?: string[];
+  access_mode?: 'only_me' | 'selected' | 'everyone';
+  access_emails?: string[];
+}
+
 export class DeployerClient {
   private readonly baseUrl: string;
 
@@ -47,6 +60,34 @@ export class DeployerClient {
 
   status(deploymentUuid: string): Promise<unknown> {
     return this.request('GET', `/v1/deployments/${encodeURIComponent(deploymentUuid)}`);
+  }
+
+  capabilities(): Promise<unknown> {
+    return this.request('GET', '/v1/capabilities');
+  }
+
+  beginAppUpload(manifest: AppManifest, size: number, sha256: string): Promise<unknown> {
+    return this.request('POST', '/v1/apps/uploads', { manifest, size, sha256 });
+  }
+
+  commitAppUpload(uploadId: string): Promise<unknown> {
+    return this.request(
+      'POST',
+      `/v1/apps/uploads/${encodeURIComponent(uploadId)}/commit`,
+      {},
+      COMMIT_TIMEOUT_MS,
+    );
+  }
+
+  appStatus(name: string): Promise<unknown> {
+    return this.request('GET', `/v1/apps/${encodeURIComponent(name)}`);
+  }
+
+  deployStatus(name: string, deployId: string): Promise<unknown> {
+    return this.request(
+      'GET',
+      `/v1/apps/${encodeURIComponent(name)}/deploys/${encodeURIComponent(deployId)}`,
+    );
   }
 
   private async request(
