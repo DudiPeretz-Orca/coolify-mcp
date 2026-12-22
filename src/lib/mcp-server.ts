@@ -958,7 +958,7 @@ export class CoolifyMcpServer extends McpServer {
           'NEVER ask for or place secret values in the manifest: declare names in secret_names, the user enters values on the review page. ' +
           "Scheduled jobs go in manifest.schedules. Crons are UTC, so confirm the user's time zone and convert. At most 5 jobs per app, runs at least 15 minutes apart, 10 minutes per run. " +
           "New, changed or removed jobs need the owner's approval in the browser. A command reads secrets from the environment; never write their values in it. " +
-          'Check progress with action app_status (name, optional deploy_id). There is no logs or restart action for apps through this tool. ' +
+          'Check a deploy with action app_status, passing name and the deploy_id returned by commit: deploy state and scheduled job warnings show only with deploy_id. There is no logs or restart action for apps through this tool. ' +
           'The app URL is https://<name>.apps.tools.orca-internal.net; per access_mode, only the owner (only_me), the listed access_emails (selected) or any signed-in Orca employee (everyone) can open it.',
         inputSchema: z
           .object({
@@ -1013,7 +1013,9 @@ export class CoolifyMcpServer extends McpServer {
               .string()
               .regex(/^[A-Za-z0-9_-]{1,64}$/)
               .optional()
-              .describe('app_status only'),
+              .describe(
+                'app_status only: pass the deploy_id returned by commit when checking a deploy',
+              ),
             name: z.string().optional(),
             owner: z.string().optional(),
             mode: z.enum(['create', 'update']).optional(),
@@ -1170,9 +1172,16 @@ export class CoolifyMcpServer extends McpServer {
             );
           }
           // An older deployer has no flag and rejects the field, even when it is [].
-          if (args.manifest!.schedules !== undefined && caps.schedules !== true) {
+          // With the flag off the deployer still accepts removals.
+          const jobs = args.manifest!.schedules;
+          if (
+            jobs !== undefined &&
+            caps.schedules !== true &&
+            (caps.schedules === undefined || jobs.length > 0)
+          ) {
+            const removal = caps.schedules === undefined ? '' : ', and [] removes them';
             return errorResult(
-              'Error: scheduled jobs are not turned on yet on this deployer. Nothing was uploaded; leave manifest.schedules out to deploy without them.',
+              `Error: scheduled jobs are not turned on yet on this deployer. Nothing was uploaded; leaving manifest.schedules out keeps the app's current jobs${removal}.`,
             );
           }
           return run(async () => {

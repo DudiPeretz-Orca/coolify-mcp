@@ -1383,22 +1383,63 @@ describe('CoolifyMcpServer v2', () => {
           expect(ok(job)).toBe(false);
         });
 
+        const begin = async (
+          extra: Record<string, unknown>,
+          schedules: unknown[],
+        ): Promise<{ content: Array<{ text: string }>; isError?: boolean }> => {
+          fetchSpy.mockResolvedValueOnce(caps(extra)).mockResolvedValueOnce(slot());
+          return callArtifactRaw(deployerServer, {
+            ...beginArgs,
+            manifest: { ...manifest, schedules },
+          });
+        };
+
+        const expectRefused = (res: {
+          content: Array<{ text: string }>;
+          isError?: boolean;
+        }): string => {
+          const text = res.content[0].text;
+          expect(res.isError).toBe(true);
+          expect(text).toMatch(/scheduled jobs are not turned on yet/i);
+          expect(text).toContain("leaving manifest.schedules out keeps the app's current jobs");
+          expect(text).not.toContain('without them');
+          expect(text).not.toContain(command);
+          expect(fetchSpy).toHaveBeenCalledTimes(1);
+          return text;
+        };
+
         it.each([
-          ['false', { schedules: false }],
-          ['missing', {}],
-        ])('capability %s refuses before any upload slot', async (_label, extra) => {
-          for (const schedules of [[job], []]) {
-            fetchSpy.mockReset();
-            fetchSpy.mockResolvedValueOnce(caps(extra));
-            const res = await callArtifactRaw(deployerServer, {
-              ...beginArgs,
-              manifest: { ...manifest, schedules },
-            });
-            expect(res.isError).toBe(true);
-            expect(res.content[0].text).toMatch(/scheduled jobs are not turned on yet/i);
-            expect(res.content[0].text).not.toContain(command);
-            expect(fetchSpy).toHaveBeenCalledTimes(1);
-          }
+          ['a non-empty list', [job]],
+          ['an empty list', []],
+        ])('capability missing refuses %s before any upload slot', async (_label, schedules) => {
+          expect(expectRefused(await begin({}, schedules))).not.toContain('[]');
+        });
+
+        it('capability false refuses a non-empty list and says [] removes the jobs', async () => {
+          const text = expectRefused(await begin({ schedules: false }, [job]));
+          expect(text).toContain('[] removes them');
+        });
+
+        it.each([
+          ['false lets [] through, so jobs can be removed', false, []],
+          ['true lets [] through', true, []],
+          ['true lets a non-empty list through', true, [job]],
+        ])('capability %s', async (_label, capability, schedules) => {
+          const res = await begin({ schedules: capability }, schedules);
+          expect(res.isError).toBeUndefined();
+          const body = JSON.parse((fetchSpy.mock.calls[1][1] as RequestInit).body as string);
+          expect(body.manifest.schedules).toEqual(schedules);
+        });
+
+        it('tells the model to check status with the deploy_id from commit', () => {
+          const tool = getTool(deployerServer) as unknown as {
+            description: string;
+            inputSchema: { shape: { deploy_id: { description?: string } } };
+          };
+          expect(tool.description).toContain('the deploy_id returned by commit');
+          expect(tool.inputSchema.shape.deploy_id.description).toContain(
+            'the deploy_id returned by commit',
+          );
         });
 
         it('without schedules an older deployer works as before', async () => {
