@@ -20,6 +20,8 @@ export interface AppManifest {
   secret_names?: string[];
   access_mode?: 'only_me' | 'selected' | 'everyone';
   access_emails?: string[];
+  /** Left out keeps the app's jobs; [] removes them. The deployer validates the rules. */
+  schedules?: Array<{ name: string; cron: string; command: string; timeout_s?: number }>;
 }
 
 export class DeployerClient {
