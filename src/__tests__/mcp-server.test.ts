@@ -1339,9 +1339,9 @@ describe('CoolifyMcpServer v2', () => {
       describe('schedules', () => {
         const command = 'python sync.py --full';
         const job = { name: 'nightly-sync', cron: '0 3 * * *', command };
-        const caps = (extra: Record<string, unknown> = {}) =>
+        const caps = (extra: Record<string, unknown> = {}): Response =>
           jsonResponse(200, { apps_mode: 'on', static: true, ...extra });
-        const slot = () => jsonResponse(201, { upload_id: 'up1' });
+        const slot = (): Response => jsonResponse(201, { upload_id: 'up1' });
 
         // Goes through the schema, as the SDK does, so unknown keys and defaults show up.
         const beginWith = async (
@@ -1373,7 +1373,7 @@ describe('CoolifyMcpServer v2', () => {
 
         it('the schema accepts only strict job objects', () => {
           const { inputSchema } = getTool(deployerServer);
-          const ok = (schedules: unknown) =>
+          const ok = (schedules: unknown): boolean =>
             inputSchema.safeParse({ ...beginArgs, manifest: { ...manifest, schedules } }).success;
           expect(ok([job])).toBe(true);
           expect(ok([{ ...job, user: 'root' }])).toBe(false);
