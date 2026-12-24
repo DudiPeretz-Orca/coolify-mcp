@@ -910,7 +910,9 @@ describe('CoolifyMcpServer v2', () => {
     const DEPLOYER = 'http://deployer.test';
     type Registered = {
       handler: (args: Record<string, unknown>, extra: unknown) => Promise<unknown>;
-      inputSchema: { safeParse: (v: unknown) => { success: boolean } };
+      inputSchema: {
+        safeParse: (v: unknown) => { success: boolean; data?: Record<string, unknown> };
+      };
     };
     const getTool = (srv: CoolifyMcpServer): Registered =>
       (srv as unknown as { _registeredTools: Record<string, Registered> })._registeredTools[
@@ -1332,6 +1334,152 @@ describe('CoolifyMcpServer v2', () => {
         );
         expect(commit.review_url).toBe('https://deployer.test/ui/review/tok');
         expect(String(fetchSpy.mock.calls[2][0])).toBe(`${DEPLOYER}/v1/apps/uploads/up1/commit`);
+      });
+
+      describe('schedules', () => {
+        const command = 'python sync.py --full';
+        const job = { name: 'nightly-sync', cron: '0 3 * * *', command };
+        const caps = (extra: Record<string, unknown> = {}): Response =>
+          jsonResponse(200, { apps_mode: 'on', static: true, ...extra });
+        const slot = (): Response => jsonResponse(201, { upload_id: 'up1' });
+
+        // Goes through the schema, as the SDK does, so unknown keys and defaults show up.
+        const beginWith = async (
+          extra: Record<string, unknown>,
+        ): Promise<Record<string, unknown>> => {
+          fetchSpy.mockResolvedValueOnce(caps({ schedules: true })).mockResolvedValueOnce(slot());
+          const parsed = getTool(deployerServer).inputSchema.safeParse({
+            ...beginArgs,
+            manifest: { ...manifest, ...extra },
+          });
+          expect(parsed.success).toBe(true);
+          const res = await callArtifactRaw(deployerServer, parsed.data!);
+          expect(res.isError).toBeUndefined();
+          return JSON.parse((fetchSpy.mock.calls[1][1] as RequestInit).body as string).manifest;
+        };
+
+        it('jobs reach the deployer unchanged', async () => {
+          const schedules = [job, { ...job, name: 'weekly', cron: '30 6 * * 1', timeout_s: 600 }];
+          expect(await beginWith({ schedules })).toEqual({ ...manifest, schedules });
+        });
+
+        it('left out stays left out, so the app keeps its jobs', async () => {
+          expect(await beginWith({})).not.toHaveProperty('schedules');
+        });
+
+        it('an empty list is sent as [], which removes the jobs', async () => {
+          expect((await beginWith({ schedules: [] })).schedules).toEqual([]);
+        });
+
+        it('the schema accepts only strict job objects', () => {
+          const { inputSchema } = getTool(deployerServer);
+          const ok = (schedules: unknown): boolean =>
+            inputSchema.safeParse({ ...beginArgs, manifest: { ...manifest, schedules } }).success;
+          expect(ok([job])).toBe(true);
+          expect(ok([{ ...job, user: 'root' }])).toBe(false);
+          expect(ok([{ name: 'a', cron: '0 3 * * *' }])).toBe(false);
+          expect(ok([{ ...job, timeout_s: 1.5 }])).toBe(false);
+          expect(ok(null)).toBe(false);
+          expect(ok(job)).toBe(false);
+        });
+
+        const begin = async (
+          extra: Record<string, unknown>,
+          schedules: unknown[],
+        ): Promise<{ content: Array<{ text: string }>; isError?: boolean }> => {
+          fetchSpy.mockResolvedValueOnce(caps(extra)).mockResolvedValueOnce(slot());
+          return callArtifactRaw(deployerServer, {
+            ...beginArgs,
+            manifest: { ...manifest, schedules },
+          });
+        };
+
+        const expectRefused = (res: {
+          content: Array<{ text: string }>;
+          isError?: boolean;
+        }): string => {
+          const text = res.content[0].text;
+          expect(res.isError).toBe(true);
+          expect(text).toMatch(/scheduled jobs are not turned on yet/i);
+          expect(text).toContain("leaving manifest.schedules out keeps the app's current jobs");
+          expect(text).not.toContain('without them');
+          expect(text).not.toContain(command);
+          expect(fetchSpy).toHaveBeenCalledTimes(1);
+          return text;
+        };
+
+        it.each([
+          ['a non-empty list', [job]],
+          ['an empty list', []],
+        ])('capability missing refuses %s before any upload slot', async (_label, schedules) => {
+          expect(expectRefused(await begin({}, schedules))).not.toContain('[]');
+        });
+
+        it('capability false refuses a non-empty list and says [] removes the jobs', async () => {
+          const text = expectRefused(await begin({ schedules: false }, [job]));
+          expect(text).toContain('[] removes them');
+        });
+
+        it.each([
+          ['false lets [] through, so jobs can be removed', false, []],
+          ['true lets [] through', true, []],
+          ['true lets a non-empty list through', true, [job]],
+        ])('capability %s', async (_label, capability, schedules) => {
+          const res = await begin({ schedules: capability }, schedules);
+          expect(res.isError).toBeUndefined();
+          const body = JSON.parse((fetchSpy.mock.calls[1][1] as RequestInit).body as string);
+          expect(body.manifest.schedules).toEqual(schedules);
+        });
+
+        it('tells the model to check status with the deploy_id from commit', () => {
+          const tool = getTool(deployerServer) as unknown as {
+            description: string;
+            inputSchema: { shape: { deploy_id: { description?: string } } };
+          };
+          expect(tool.description).toContain('the deploy_id returned by commit');
+          expect(tool.inputSchema.shape.deploy_id.description).toContain(
+            'the deploy_id returned by commit',
+          );
+        });
+
+        it('without schedules an older deployer works as before', async () => {
+          fetchSpy.mockResolvedValueOnce(caps()).mockResolvedValueOnce(slot());
+          const res = await callArtifactRaw(deployerServer, beginArgs);
+          expect(res.isError).toBeUndefined();
+          expect(fetchSpy).toHaveBeenCalledTimes(2);
+        });
+
+        const appStatus = async (
+          deploy: Record<string, unknown>,
+        ): Promise<Record<string, unknown>> => {
+          fetchSpy
+            .mockResolvedValueOnce(jsonResponse(200, { name: 'myapp' }))
+            .mockResolvedValueOnce(jsonResponse(200, deploy));
+          return JSON.parse(
+            await callArtifact(deployerServer, {
+              action: 'app_status',
+              name: 'myapp',
+              deploy_id: 'd1',
+            }),
+          ).deploy;
+        };
+
+        it('explains schedules_failed next to the warnings', async () => {
+          const deploy = await appStatus({ state: 'live', warnings: ['schedules_failed'] });
+          expect(deploy.warnings).toEqual(['schedules_failed']);
+          expect(deploy.schedules_failed).toBe(
+            'The app is live, but its scheduled jobs could not be updated; redeploy to try again.',
+          );
+        });
+
+        it.each([
+          ['no warnings', { state: 'live', warnings: [] }],
+          ['another warning', { state: 'live', warnings: ['other'] }],
+          ['an older deployer', { state: 'live' }],
+          ['a deploy that is not live', { state: 'failed', warnings: ['schedules_failed'] }],
+        ])('adds no sentence for %s', async (_label, deploy) => {
+          expect(await appStatus(deploy)).toEqual(deploy);
+        });
       });
 
       it('app_status_has_no_logs', async () => {

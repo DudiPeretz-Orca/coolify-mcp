@@ -956,7 +956,9 @@ export class CoolifyMcpServer extends McpServer {
           'the reply has upload_url + fields: the sandbox POSTs the zip as multipart/form-data with every field first and the file last, then call commit with kind "app" and upload_id. ' +
           'Commit returns review_url: give it to the user, who must open it in a browser, sign in with Google, enter secret values and approve; nothing is deployed until then. ' +
           'NEVER ask for or place secret values in the manifest: declare names in secret_names, the user enters values on the review page. ' +
-          'Check progress with action app_status (name, optional deploy_id). There is no logs or restart action for apps through this tool. ' +
+          "Scheduled jobs go in manifest.schedules. Crons are UTC, so confirm the user's time zone and convert. At most 5 jobs per app, runs at least 15 minutes apart, 10 minutes per run. " +
+          "New, changed or removed jobs need the owner's approval in the browser. A command reads secrets from the environment; never write their values in it. " +
+          'Check a deploy with action app_status, passing name and the deploy_id returned by commit: deploy state and scheduled job warnings show only with deploy_id. There is no logs or restart action for apps through this tool. ' +
           'The app URL is https://<name>.apps.tools.orca-internal.net; per access_mode, only the owner (only_me), the listed access_emails (selected) or any signed-in Orca employee (everyone) can open it.',
         inputSchema: z
           .object({
@@ -976,6 +978,21 @@ export class CoolifyMcpServer extends McpServer {
                 secret_names: z.array(z.string()).optional(),
                 access_mode: z.enum(['only_me', 'selected', 'everyone']).optional(),
                 access_emails: z.array(z.string()).optional(),
+                schedules: z
+                  .array(
+                    z
+                      .object({
+                        name: z.string(),
+                        cron: z.string(),
+                        command: z.string(),
+                        timeout_s: z.number().int().optional(),
+                      })
+                      .strict(),
+                  )
+                  .optional()
+                  .describe(
+                    "scheduled jobs run inside the app's container: name ([a-z0-9-]), cron (5 numeric fields, UTC), command (one line), timeout_s (default 300, max 600). Leave out to keep the app's jobs; [] removes them",
+                  ),
               })
               .strict()
               .optional()
@@ -996,7 +1013,9 @@ export class CoolifyMcpServer extends McpServer {
               .string()
               .regex(/^[A-Za-z0-9_-]{1,64}$/)
               .optional()
-              .describe('app_status only'),
+              .describe(
+                'app_status only: pass the deploy_id returned by commit when checking a deploy',
+              ),
             name: z.string().optional(),
             owner: z.string().optional(),
             mode: z.enum(['create', 'update']).optional(),
@@ -1122,9 +1141,22 @@ export class CoolifyMcpServer extends McpServer {
             return run(async () => {
               const status = await appDeployer.appStatus(args.name!);
               if (!args.deploy_id) return { app: status };
+              const deploy = (await appDeployer.deployStatus(args.name!, args.deploy_id)) as {
+                state?: string;
+                warnings?: string[];
+              };
+              // The warning can be saved before the deploy is live, so check both.
+              const jobsFailed =
+                deploy.state === 'live' && deploy.warnings?.includes('schedules_failed');
               return {
                 app: status,
-                deploy: await appDeployer.deployStatus(args.name!, args.deploy_id),
+                deploy: jobsFailed
+                  ? {
+                      ...deploy,
+                      schedules_failed:
+                        'The app is live, but its scheduled jobs could not be updated; redeploy to try again.',
+                    }
+                  : deploy,
               };
             });
           }
@@ -1133,10 +1165,23 @@ export class CoolifyMcpServer extends McpServer {
           }
           // begin
           const caps = (await appDeployer.capabilities().catch(() => undefined)) as
-            { apps_mode?: string } | undefined;
+            { apps_mode?: string; schedules?: boolean } | undefined;
           if (caps?.apps_mode !== 'on') {
             return errorResult(
               'Error: full-app deploys are switched off on this deployer (apps_mode is not on). Only static artifacts can be deployed right now.',
+            );
+          }
+          // An older deployer has no flag and rejects the field, even when it is [].
+          // With the flag off the deployer still accepts removals.
+          const jobs = args.manifest!.schedules;
+          if (
+            jobs !== undefined &&
+            caps.schedules !== true &&
+            (caps.schedules === undefined || jobs.length > 0)
+          ) {
+            const removal = caps.schedules === undefined ? '' : ', and [] removes them';
+            return errorResult(
+              `Error: scheduled jobs are not turned on yet on this deployer. Nothing was uploaded; leaving manifest.schedules out keeps the app's current jobs${removal}.`,
             );
           }
           return run(async () => {

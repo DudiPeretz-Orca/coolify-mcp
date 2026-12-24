@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added (Orca fork)
+
+- **`artifact` kind `app` accepts `manifest.schedules`** (scheduled jobs: `name`, `cron` in UTC, `command`, optional `timeout_s`). Left out keeps the app's jobs, `[]` removes them. `begin` refuses the field when the deployer does not report the `schedules` capability, and `app_status` explains a `schedules_failed` warning.
+
 ### Security (Orca fork)
 
 - **`application` tool no longer accepts `custom_docker_run_options`.** Coolify turns that field into raw `docker run` flags (`--privileged`, `--cap-add`, `--device`), so any connector user could run a privileged container on the shared host. Removed from the tool schema, every create/update forwarding path, and the client request types. The `update` action now builds its PATCH body from the schema's declared fields (allowlist) instead of spreading all arguments.
